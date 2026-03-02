@@ -1,0 +1,107 @@
+services:
+  # ── AI Stack ────────────────────────────────────────────────────────────────
+  ollama:
+    image: ollama/ollama:latest
+    container_name: ollama
+    restart: unless-stopped
+    profiles: [ "ai", "soc" ]
+    volumes:
+      - ./ollama_data:/root/.ollama
+    ports:
+      - "11434:11434"
+    deploy:
+      resources:
+        limits:
+          cpus: '48.0'
+          memory: 24G
+    environment:
+      - OLLAMA_HOST=0.0.0.0
+      - OLLAMA_KEEP_ALIVE=-1
+      - OLLAMA_NUM_PARALLEL=2
+
+  deepseek-setup:
+    image: ollama/ollama:latest
+    container_name: deepseek-setup
+    profiles: [ "ai", "soc" ]
+    environment:
+      - OLLAMA_HOST=ollama:11434
+    entrypoint: /bin/sh
+    command: >
+      -c "echo 'Waiting for Ollama server...'; until ollama list > /dev/null 2>&1; do sleep 2; done;
+
+      echo 'Removing old big model if present...'; ollama rm deepseek-r1:32b || true;
+
+      echo 'Pulling DeepSeek-R1 14B...'; ollama pull deepseek-r1:14b;
+
+      echo 'DeepSeek-R1 14B ready!'; ollama list;"
+    depends_on:
+      - ollama
+
+  open-webui:
+    image: ghcr.io/open-webui/open-webui:main
+    container_name: open-webui
+    restart: unless-stopped
+    profiles: [ "ai", "soc" ]
+    ports:
+      - "3000:8080"
+    environment:
+      - OLLAMA_BASE_URL=http://ollama:11434
+    volumes:
+      - ./webui_data:/app/backend/data
+    depends_on:
+      - ollama
+
+  # ── SOC Dashboard Backend (Express API) ────────────────────────────────────
+  soc-backend:
+    build:
+      context: ./soc-dashboard/backend
+      dockerfile: Dockerfile
+    container_name: soc-backend
+    restart: unless-stopped
+    profiles: [ "soc" ]
+    network_mode: host
+    env_file:
+      - .env.soc
+    environment:
+      PORT: 3001
+      NODE_ENV: production
+    healthcheck:
+      test: [ "CMD", "wget", "-qO-", "http://localhost:3001/ready" ]
+      interval: 15s
+      timeout: 5s
+      retries: 3
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock:ro
+
+  # ── SOC Dashboard Frontend (Nginx + React) ────────────────────────────────
+  soc-frontend:
+    build:
+      context: ./soc-dashboard/frontend
+      dockerfile: Dockerfile
+    container_name: soc-frontend
+    restart: unless-stopped
+    profiles: [ "soc" ]
+    ports:
+      - "5050:80"
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    depends_on:
+      soc-backend:
+        condition: service_started
+
+  # ── Alert Correlation Engine (Python) ──────────────────────────────────────
+  soc-correlator:
+    build:
+      context: ./soc-correlator
+      dockerfile: Dockerfile
+    container_name: soc-correlator
+    restart: unless-stopped
+    profiles: [ "soc" ]
+    network_mode: host
+    env_file:
+      - .env.soc
+    environment:
+      LOG_LEVEL: INFO
+      POLL_SECONDS: 30
+      CORRELATION_WINDOW_MIN: 5
+      BURST_THRESHOLD: 10
